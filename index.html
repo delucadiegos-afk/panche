@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0a0014">
+<title>EL PANCHERO REBUSCADO</title>
+<style>
+  @font-face { font-family: 'PixelFallback'; src: local('Courier New'); }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; background:#0a0014; overflow:hidden; touch-action:none; overscroll-behavior:none; -webkit-user-select:none; user-select:none; }
+  body { display:flex; align-items:center; justify-content:center; font-family:'Courier New', monospace; }
+  #wrap { position:relative; }
+  canvas {
+    display:block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    border:4px solid #2d1b4e;
+    box-shadow: 0 0 40px rgba(255,0,150,.35), inset 0 0 60px rgba(0,0,0,.5);
+    background:#0a0014;
+    -webkit-tap-highlight-color: transparent;
+  }
+  @media (max-width:520px) {
+    canvas { border-width:2px; box-shadow:none; }
+    #crt, #vignette { inset:2px !important; }
+  }
+  /* CRT scanlines */
+  #crt {
+    position:absolute; inset:4px; pointer-events:none; z-index:5;
+    background: repeating-linear-gradient(0deg, rgba(0,0,0,.18) 0px, rgba(0,0,0,.18) 1px, transparent 2px, transparent 4px);
+    mix-blend-mode:multiply;
+  }
+  #vignette {
+    position:absolute; inset:4px; pointer-events:none; z-index:6;
+    background: radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,.45) 100%);
+  }
+  /* Controles táctiles */
+  #touch {
+    position:absolute; inset:0; z-index:10; display:none; pointer-events:none;
+  }
+  .tbtn {
+    position:absolute; pointer-events:auto; user-select:none; -webkit-user-select:none;
+    background:rgba(255,255,255,.08); border:2px solid rgba(255,0,200,.55);
+    color:#ff7ae0; font-weight:bold; font-family:'Courier New',monospace;
+    display:flex; align-items:center; justify-content:center; text-align:center;
+    border-radius:10px; font-size:20px;
+    -webkit-tap-highlight-color: transparent;
+    backdrop-filter: blur(1px);
+  }
+  .tbtn:active { background:rgba(255,0,200,.35); }
+  #padU{left:68px;bottom:118px;width:56px;height:52px;}
+  #padD{left:68px;bottom:10px;width:56px;height:52px;}
+  #padL{left:8px;bottom:62px;width:56px;height:52px;}
+  #padR{left:128px;bottom:62px;width:56px;height:52px;}
+  #btnKiss{right:12px;bottom:56px;width:96px;height:76px;font-size:15px;border-color:#ff2d78;color:#ff5c93;border-radius:50%;}
+  #btnBeer{right:118px;bottom:24px;width:78px;height:54px;font-size:14px;border-color:#ffd23e;color:#ffd23e;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="480" height="600"></canvas>
+  <div id="crt"></div>
+  <div id="vignette"></div>
+  <div id="touch">
+    <div class="tbtn" id="padU">▲</div>
+    <div class="tbtn" id="padD">▼</div>
+    <div class="tbtn" id="padL">◀</div>
+    <div class="tbtn" id="padR">▶</div>
+    <div class="tbtn" id="btnKiss">💋<br>CHAPAR</div>
+    <div class="tbtn" id="btnBeer">🍺 BIRRA</div>
+  </div>
+</div>
+<script>
+(() => {
+const cv = document.getElementById('game');
+const cx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+cx.imageSmoothingEnabled = false;
+
+// ---------- RESPONSIVE: escalar el juego a la pantalla ----------
+function fitScreen() {
+  const vw = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+  const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  const margin = vw <= 520 ? 4 : 16;
+  const scale = Math.min((vw - margin) / W, (vh - margin) / H);
+  cv.style.width  = Math.floor(W * scale) + 'px';
+  cv.style.height = Math.floor(H * scale) + 'px';
+}
+fitScreen();
+addEventListener('resize', fitScreen);
+addEventListener('orientationchange', () => setTimeout(fitScreen, 150));
+if (window.visualViewport) window.visualViewport.addEventListener('resize', fitScreen);
+// bloquear zoom por doble tap y menú contextual
+document.addEventListener('dblclick', e => e.preventDefault(), {passive:false});
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+// ---------- ESTADO ----------
+const ST = { TITLE:0, PLAY:1, OVER:2 };
+let state = ST.TITLE;
+let score = 0, hiScore = 0;
+let timeLeft = 60;
+let beer = 0;            // 0..100
+let beersDrunk = 0;
+let multi = 1, multiT = 0;
+let shake = 0, drunkWobble = 0;
+let frame = 0;
+let floats = [];         // textos flotantes
+let particles = [];
+let kissAnim = 0;
+let slapAnim = 0;
+
+// ---------- AUDIO (chiptune simple) ----------
+let AC = null;
+function beep(f, d=0.08, type='square', vol=0.08, slide=0) {
+  try {
+    if (!AC) AC = new (window.AudioContext||window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type; o.frequency.value = f;
+    if (slide) o.frequency.linearRampToValueAtTime(f+slide, AC.currentTime+d);
+    g.gain.value = vol;
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+d);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime+d);
+  } catch(e){}
+}
+function sndKiss(){ beep(660,.07,'square',.09); setTimeout(()=>beep(880,.07,'square',.09),60); setTimeout(()=>beep(1320,.12,'square',.09),120); }
+function sndSlap(){ beep(180,.15,'sawtooth',.12,-100); }
+function sndBeer(){ beep(330,.1,'triangle',.1); setTimeout(()=>beep(440,.1,'triangle',.1),90); setTimeout(()=>beep(550,.1,'triangle',.1),180); setTimeout(()=>beep(660,.2,'triangle',.12),270); }
+function sndStart(){ [262,330,392,523].forEach((f,i)=>setTimeout(()=>beep(f,.1,'square',.08),i*100)); }
+function sndOver(){ [392,330,262,196].forEach((f,i)=>setTimeout(()=>beep(f,.18,'square',.09),i*160)); }
+
+// ---------- INPUT ----------
+const keys = {};
+addEventListener('keydown', e => {
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === ' ') keys['space'] = true;
+  if (state !== ST.PLAY && (e.key===' '||e.key==='Enter')) tryStart();
+  if (state === ST.PLAY && (e.key==='b'||e.key==='B')) drinkBeer();
+  if (state === ST.PLAY && e.key===' ') tryKiss();
+});
+addEventListener('keyup', e => {
+  keys[e.key.toLowerCase()] = false;
+  if (e.key === ' ') keys['space'] = false;
+});
+
+// Touch
+const isTouch = 'ontouchstart' in window;
+if (isTouch) document.getElementById('touch').style.display = 'block';
+function bindBtn(id, key, onPress) {
+  const el = document.getElementById(id);
+  el.addEventListener('touchstart', e => { e.preventDefault(); keys[key]=true; if(onPress) onPress(); }, {passive:false});
+  el.addEventListener('touchend',   e => { e.preventDefault(); keys[key]=false; }, {passive:false});
+  el.addEventListener('touchcancel',e => { keys[key]=false; }, {passive:false});
+}
+bindBtn('padU','arrowup'); bindBtn('padD','arrowdown');
+bindBtn('padL','arrowleft'); bindBtn('padR','arrowright');
+bindBtn('btnKiss','_k', () => { if(state===ST.PLAY) tryKiss(); else tryStart(); });
+bindBtn('btnBeer','_b', () => { if(state===ST.PLAY) drinkBeer(); else tryStart(); });
+cv.addEventListener('touchstart', e => { if(state!==ST.PLAY) tryStart(); }, {passive:true});
+cv.addEventListener('mousedown', () => { if(state!==ST.PLAY) tryStart(); });
+
+// ---------- JUGADOR ----------
+const player = { x:W/2, y:H/2+60, spd:2.4, dir:1, walk:0 };
+
+// ---------- CHICAS ----------
+const HAIRS = ['#3a2210','#f5d547','#d44a1e','#1a1a1a','#7a4ae0','#ff2d78'];
+const DRESSES = ['#ff2d78','#36d6ff','#9dff36','#ffd23e','#c04aff','#ff7a36'];
+let girls = [];
+function spawnGirl() {
+  const m = 40;
+  girls.push({
+    x: m + Math.random()*(W-2*m),
+    y: 120 + Math.random()*(H-220),
+    vx: (Math.random()-.5)*1.4,
+    vy: (Math.random()-.5)*1.4,
+    hair: HAIRS[(Math.random()*HAIRS.length)|0],
+    dress: DRESSES[(Math.random()*DRESSES.length)|0],
+    wants: false,        // corazón = quiere chapar
+    wantT: 0,
+    cool: Math.random()*3+1, // tiempo hasta decidir
+    walk: Math.random()*10,
+    kissed: 0,           // anim de beso
+    angry: 0             // anim de enojo
+  });
+}
+
+// ---------- PANCHOS (bonus del panchero) ----------
+let panchos = [];
+function spawnPancho() {
+  panchos.push({ x: 50+Math.random()*(W-100), y: 130+Math.random()*(H-240), t: 8 });
+}
+
+// ---------- LÓGICA ----------
+function tryStart() {
+  if (state === ST.PLAY) return;
+  score = 0; timeLeft = 60; beer = 0; beersDrunk = 0; multi = 1; multiT = 0;
+  drunkWobble = 0; floats = []; particles = []; girls = []; panchos = [];
+  player.x = W/2; player.y = H/2+60;
+  for (let i=0;i<6;i++) spawnGirl();
+  spawnPancho();
+  state = ST.PLAY;
+  sndStart();
+}
+
+function addFloat(x,y,txt,col) { floats.push({x,y,txt,col,t:1.2}); }
+
+function tryKiss() {
+  if (kissAnim>0 || slapAnim>0) return;
+  let target = null, best = 46;
+  for (const g of girls) {
+    const d = Math.hypot(g.x-player.x, g.y-player.y);
+    if (d < best) { best = d; target = g; }
+  }
+  if (!target) { beep(120,.05,'square',.05); return; }
+  if (target.wants) {
+    const pts = 100 * multi;
+    score += pts;
+    beer = Math.min(100, beer + 22);
+    target.wants = false; target.cool = 4 + Math.random()*4;
+    target.kissed = 0.8;
+    kissAnim = 0.4;
+    addFloat(target.x, target.y-40, '+'+pts, '#ff5c93');
+    addFloat(target.x, target.y-56, '¡CHAPE!', '#ffd23e');
+    for (let i=0;i<10;i++) particles.push({
+      x:target.x, y:target.y-24, vx:(Math.random()-.5)*3, vy:-1-Math.random()*2,
+      t:1, kind:'heart'
+    });
+    sndKiss();
+  } else {
+    score = Math.max(0, score - 50);
+    target.angry = 0.9;
+    slapAnim = 0.5;
+    shake = 8;
+    addFloat(player.x, player.y-44, '-50  ¡PLAF!', '#ff3636');
+    addFloat(player.x, player.y-60, '"¡Cortala, bobo!"', '#ffffff');
+    sndSlap();
+  }
+}
+
+function drinkBeer() {
+  if (beer < 100) { beep(150,.06,'square',.05); addFloat(player.x, player.y-44, 'Falta birra...', '#9aa'); return; }
+  beer = 0; beersDrunk++;
+  score += 250;
+  multi = 2; multiT = 10;
+  drunkWobble = Math.min(1, drunkWobble + 0.35);
+  addFloat(player.x, player.y-50, '🍺 +250  ¡x2 ACTIVADO!', '#ffd23e');
+  sndBeer();
+}
+
+function update(dt) {
+  frame++;
+  if (state !== ST.PLAY) return;
+
+  // tiempo
+  timeLeft -= dt;
+  if (multiT > 0) { multiT -= dt; if (multiT <= 0) multi = 1; }
+  drunkWobble = Math.max(0, drunkWobble - dt*0.04);
+  if (timeLeft <= 0) {
+    timeLeft = 0; state = ST.OVER;
+    if (score > hiScore) hiScore = score;
+    sndOver();
+    return;
+  }
+
+  // mover jugador (con tambaleo si tomó birra)
+  let dx=0, dy=0;
+  if (keys['arrowleft']||keys['a']) dx-=1;
+  if (keys['arrowright']||keys['d']) dx+=1;
+  if (keys['arrowup']||keys['w']) dy-=1;
+  if (keys['arrowdown']||keys['s']) dy+=1;
+  if (dx||dy) {
+    const l = Math.hypot(dx,dy); dx/=l; dy/=l;
+    const wob = drunkWobble * Math.sin(frame*0.15) * 1.2;
+    player.x += (dx*player.spd) + wob;
+    player.y += dy*player.spd;
+    player.walk += 0.25;
+    if (dx) player.dir = dx>0?1:-1;
+  }
+  player.x = Math.max(28, Math.min(W-28, player.x));
+  player.y = Math.max(120, Math.min(H-60, player.y));
+
+  // chicas
+  for (const g of girls) {
+    g.x += g.vx; g.y += g.vy; g.walk += 0.18;
+    if (g.x<34||g.x>W-34) g.vx*=-1;
+    if (g.y<126||g.y>H-66) g.vy*=-1;
+    if (Math.random()<0.008) { g.vx=(Math.random()-.5)*1.6; g.vy=(Math.random()-.5)*1.6; }
+    if (g.kissed>0) g.kissed-=dt;
+    if (g.angry>0) g.angry-=dt;
+    if (g.wants) {
+      g.wantT -= dt;
+      if (g.wantT <= 0) g.wants = false, g.cool = 3+Math.random()*4;
+    } else {
+      g.cool -= dt;
+      if (g.cool <= 0 && Math.random() < 0.5) { g.wants = true; g.wantT = 3.5+Math.random()*2; }
+      else if (g.cool <= 0) g.cool = 1+Math.random()*2;
+    }
+  }
+  // más chicas con el tiempo
+  if (girls.length < 6 + Math.floor((60-timeLeft)/15) && Math.random()<0.01) spawnGirl();
+
+  // panchos
+  for (const p of panchos) p.t -= dt;
+  panchos = panchos.filter(p => {
+    if (p.t<=0) return false;
+    if (Math.hypot(p.x-player.x,p.y-player.y) < 26) {
+      score += 50*multi; timeLeft = Math.min(60, timeLeft+3);
+      addFloat(p.x,p.y-20,'🌭 +'+(50*multi)+'  +3seg','#9dff36');
+      beep(523,.08,'square',.08); setTimeout(()=>beep(784,.1,'square',.08),70);
+      return false;
+    }
+    return true;
+  });
+  if (panchos.length===0 && Math.random()<0.012) spawnPancho();
+
+  // anims y partículas
+  if (kissAnim>0) kissAnim-=dt;
+  if (slapAnim>0) slapAnim-=dt;
+  if (shake>0) shake = Math.max(0, shake - dt*30);
+  for (const f of floats) { f.t-=dt; f.y-=0.6; }
+  floats = floats.filter(f=>f.t>0);
+  for (const p of particles) { p.t-=dt; p.x+=p.vx; p.y+=p.vy; p.vy+=0.03; }
+  particles = particles.filter(p=>p.t>0);
+}
+
+// ---------- DIBUJO PIXEL ----------
+function px(x,y,w,h,c){ cx.fillStyle=c; cx.fillRect(Math.round(x),Math.round(y),w,h); }
+
+// El Panchero: gorra trucker camuflada con panel blanco, remera negra, chivita
+function drawPanchero(x,y,dir,walk,kissing,slapped) {
+  cx.save();
+  cx.translate(Math.round(x),Math.round(y));
+  cx.scale(dir,1);
+  const bob = Math.sin(walk)*1.5;
+  const legA = Math.sin(walk*2)*3;
+  // sombra
+  cx.fillStyle='rgba(0,0,0,.4)'; cx.beginPath(); cx.ellipse(0,26,14,5,0,0,7); cx.fill();
+  // piernas
+  px(-7+legA*0.3,14+ -legA*0.2,5,12,'#27496d');
+  px(2-legA*0.3,14+legA*0.2,5,12,'#27496d');
+  px(-8+legA*0.3,25,7,4,'#eee'); px(1-legA*0.3,25,7,4,'#eee');
+  // torso remera negra
+  px(-9,bob-2,18,17,'#141414');
+  px(-9,bob+10,18,4,'#0c0c0c');
+  // brazos
+  if (kissing) { px(8,bob,10,5,'#141414'); px(16,bob-1,5,5,'#e8a86e'); }
+  else { px(-12,bob+1,4,10,'#141414'); px(8,bob+1,4,10,'#141414'); px(-12,bob+10,4,4,'#e8a86e'); px(8,bob+10,4,4,'#e8a86e'); }
+  // cabeza (más detalle)
+  px(-7,bob-16,14,14,'#e8a86e');
+  px(-7,bob-16,14,2,'#d8946a');              // sombra de la visera en la frente
+  px(-7,bob-6,14,2,'#dc9c64');                // sombra mandíbula
+  // pelo a los costados y patillas
+  px(-8,bob-15,2,8,'#4a3320'); px(6,bob-15,2,8,'#4a3320');
+  px(-7,bob-8,2,3,'#4a3320');
+  // cejas
+  px(-5,bob-13,3,1,'#3a2a18'); px(2,bob-13,3,1,'#3a2a18');
+  // nariz
+  px(0,bob-10,2,3,'#d8946a'); px(0,bob-8,3,1,'#c8845a');
+  // chivita más definida (bigote fino + barba en el mentón)
+  px(-3,bob-5,7,1,'#3a2a18');                 // bigote
+  px(-2,bob-4,5,2,'#3a2a18');                 // mentón
+  px(-1,bob-2,3,1,'#2a1e10');
+  // boca (besando = labios / riendo con dientes)
+  if (kissing) { px(5,bob-8,4,3,'#ff5c93'); }
+  else if (slapped) { px(-2,bob-7,5,2,'#7a2020'); }
+  else {
+    px(-2,bob-7,6,3,'#6a2828');               // boca abierta riéndose
+    px(-2,bob-7,6,1,'#fff');                  // dientes
+  }
+  // ojos (achinados de risa)
+  if (slapped) { px(-5,bob-12,3,1,'#000'); px(2,bob-12,3,1,'#000'); }
+  else {
+    px(-5,bob-12,3,1,'#1a1a1a'); px(2,bob-12,3,1,'#1a1a1a');
+    px(-5,bob-11,1,1,'#1a1a1a'); px(4,bob-11,1,1,'#1a1a1a'); // arruguitas de risa
+  }
+  // cachetes con color
+  px(-6,bob-9,2,2,'#e09070'); px(4,bob-9,2,2,'#e09070');
+  // mejilla colorada si lo cachetearon
+  if (slapped) px(-6,bob-9,3,3,'#ff6a6a');
+  // GORRA trucker: panel frontal blanco + camu + visera
+  px(-8,bob-22,16,7,'#f2f2f2');               // frente blanca
+  px(-8,bob-22,16,2,'#4a5d3a');               // camu arriba
+  px(-8,bob-21,3,2,'#5d7a4a'); px(3,bob-21,3,2,'#3a4a2e');
+  px(-2,bob-20,8,4,'#ffd23e');                // logo amarillo
+  cx.fillStyle='#141414'; cx.font='bold 4px monospace'; cx.fillText('MBC',-1,bob-16.5);
+  px(2,bob-16,12,3,'#3d4d30');                // visera camuflada
+  px(6,bob-16,4,3,'#55683f');
+  cx.restore();
+}
+
+// Retrato grande del Panchero (pantalla de título) — riéndose a carcajadas
+function drawPortrait(xc, yc, s) {
+  cx.save();
+  cx.translate(Math.round(xc), Math.round(yc));
+  const P = (x,y,w,h,c)=>{ cx.fillStyle=c; cx.fillRect(x*s,y*s,w*s,h*s); };
+  // pelo de atrás asomando
+  P(-9,-7,18,14,'#4a3320');
+  // cuello y remera
+  P(-4,9,8,4,'#dc9c64');
+  P(-10,12,20,5,'#141414');
+  P(-3,12,6,2,'#0c0c0c');
+  // cara
+  P(-8,-8,16,18,'#e8a86e');
+  // sombras de volumen
+  P(-8,-8,16,2,'#d8946a');           // sombra visera
+  P(-8,6,2,4,'#dc9c64'); P(6,6,2,4,'#dc9c64'); // costados mandíbula
+  P(-4,8,8,2,'#dc9c64');             // mentón
+  // patillas y pelo a los costados
+  P(-9,-6,2,10,'#4a3320'); P(7,-6,2,10,'#4a3320');
+  P(-8,2,1,4,'#5a4028'); P(7,2,1,4,'#5a4028');
+  // cejas levantadas (riéndose)
+  P(-6,-5,4,1,'#3a2a18'); P(2,-5,4,1,'#3a2a18');
+  P(-6,-6,1,1,'#3a2a18'); P(5,-6,1,1,'#3a2a18');
+  // ojos achinados de risa (cerrados, en arco)
+  P(-6,-3,1,1,'#1a1a1a'); P(-5,-4,3,1,'#1a1a1a'); P(-2,-3,1,1,'#1a1a1a');
+  P(1,-3,1,1,'#1a1a1a'); P(2,-4,3,1,'#1a1a1a'); P(5,-3,1,1,'#1a1a1a');
+  // arrugas de risa al costado de los ojos
+  P(-8,-3,1,1,'#c8845a'); P(7,-3,1,1,'#c8845a');
+  // nariz
+  P(-1,-2,2,3,'#d8946a'); P(-2,1,4,1,'#c8845a');
+  // cachetes colorados de risa
+  P(-7,0,2,2,'#e88c6c'); P(5,0,2,2,'#e88c6c');
+  // líneas de la sonrisa
+  P(-5,2,1,3,'#c8845a'); P(4,2,1,3,'#c8845a');
+  // BOCA bien abierta riéndose
+  P(-4,3,8,5,'#5a1e1e');             // interior
+  P(-4,3,8,2,'#ffffff');             // dientes de arriba
+  P(-4,3,1,2,'#e8e8e8'); P(3,3,1,2,'#e8e8e8');
+  P(-2,6,4,2,'#c04a50');             // lengua
+  P(-5,3,1,4,'#8a3a3a'); P(4,3,1,4,'#8a3a3a'); // comisuras
+  // chivita: bigote fino + barba candado en el mentón
+  P(-4,2,2,1,'#3a2a18'); P(2,2,2,1,'#3a2a18');  // bigote a los lados
+  P(-3,8,6,2,'#3a2a18');             // mentón
+  P(-2,10,4,1,'#2a1e10');
+  P(-5,4,1,4,'#3a2a18'); P(4,4,1,4,'#3a2a18');  // candado bajando
+  // GORRA TRUCKER
+  // panel frontal blanco
+  P(-8,-13,16,6,'#f2f2f2');
+  P(-8,-13,16,1,'#dcdcdc');
+  // copa camuflada arriba
+  P(-8,-15,16,2,'#4a5d3a');
+  P(-7,-15,3,1,'#5d7a4a'); P(-1,-15,2,2,'#3a4a2e'); P(3,-14,3,1,'#5d7a4a'); P(6,-15,2,1,'#2e3a24');
+  P(-6,-14,2,1,'#6a8a55');
+  // costado de red (trucker)
+  P(8,-13,2,6,'#4a5d3a');
+  P(8,-12,1,1,'#2e3a24'); P(9,-10,1,1,'#2e3a24');
+  // logo amarillo en el panel
+  P(-4,-12,8,4,'#ffd23e');
+  P(-4,-12,8,1,'#e8b820');
+  cx.fillStyle='#141414';
+  cx.font='bold '+(2.6*s)+'px monospace'; cx.textAlign='center';
+  cx.fillText('MBC', 0, -9*s); cx.textAlign='left';
+  // visera camuflada (ladeada hacia un costado como en la foto)
+  P(-13,-9,9,3,'#3d4d30');
+  P(-12,-8,4,1,'#55683f'); P(-10,-9,2,1,'#2e3a24');
+  P(-13,-7,8,1,'#2a3520');
+  cx.restore();
+}
+
+function drawGirl(g) {
+  cx.save();
+  cx.translate(Math.round(g.x),Math.round(g.y));
+  const dir = g.vx>=0?1:-1;
+  cx.scale(dir,1);
+  const bob = Math.sin(g.walk)*1.8;
+  const legA = Math.sin(g.walk*2)*3;
+  cx.fillStyle='rgba(0,0,0,.4)'; cx.beginPath(); cx.ellipse(0,26,12,4,0,0,7); cx.fill();
+  // piernas
+  px(-5+legA*0.3,16,4,9,'#e8b080');
+  px(1-legA*0.3,16,4,9,'#e8b080');
+  px(-6+legA*0.3,24,5,3,g.dress); px(1-legA*0.3,24,5,3,g.dress);
+  // vestido
+  px(-8,bob+2,16,15,g.dress);
+  px(-7,bob-2,14,5,g.dress);
+  // brazos
+  px(-10,bob+1,3,9,'#e8b080'); px(7,bob+1,3,9,'#e8b080');
+  // cabeza
+  px(-6,bob-14,12,13,'#e8b080');
+  // pelo
+  px(-7,bob-17,14,6,g.hair);
+  px(-8,bob-14,3,12,g.hair); px(5,bob-14,3,12,g.hair);
+  // ojos y boca
+  if (g.angry>0) {
+    px(-4,bob-10,3,1,'#000'); px(1,bob-10,3,1,'#000');
+    px(-2,bob-5,4,2,'#a02020');
+  } else if (g.kissed>0) {
+    px(-4,bob-10,2,1,'#000'); px(2,bob-10,2,1,'#000');
+    px(-1,bob-5,3,2,'#ff2d78');
+    px(-6,bob-7,2,2,'#ff9ab8'); px(4,bob-7,2,2,'#ff9ab8');
+  } else {
+    px(-4,bob-10,2,2,'#1a1a1a'); px(2,bob-10,2,2,'#1a1a1a');
+    px(-1,bob-5,3,1,'#c04a60');
+  }
+  cx.restore();
+  // corazón "quiere chapar"
+  if (g.wants) {
+    const hb = Math.sin(frame*0.2)*2;
+    cx.save(); cx.translate(g.x, g.y-34+hb);
+    drawHeart(0,0,1.2,'#ff2d78');
+    cx.restore();
+  }
+  if (g.angry>0) {
+    cx.fillStyle='#ff3636'; cx.font='bold 14px monospace';
+    cx.fillText('💢', g.x+8, g.y-30);
+  }
+}
+
+function drawHeart(x,y,s,c) {
+  cx.fillStyle=c;
+  cx.fillRect(x-4*s,y-3*s,3*s,3*s);
+  cx.fillRect(x+1*s,y-3*s,3*s,3*s);
+  cx.fillRect(x-5*s,y-1*s,10*s,3*s);
+  cx.fillRect(x-3*s,y+2*s,6*s,2*s);
+  cx.fillRect(x-1*s,y+4*s,2*s,2*s);
+}
+
+function drawPancho(p) {
+  cx.save(); cx.translate(p.x,p.y);
+  const bob = Math.sin(frame*0.1+p.x)*2;
+  cx.translate(0,bob);
+  px(-10,-3,20,7,'#e0a050');   // pan
+  px(-8,-2,16,4,'#c0392b');    // salchicha
+  px(-7,-1,3,1,'#ffd23e'); px(-1,-1,3,1,'#ffd23e'); px(4,-1,3,1,'#ffd23e'); // mostaza
+  if (p.t<3 && Math.floor(frame/10)%2===0) { cx.globalAlpha=0.4; }
+  cx.restore();
+}
+
+// ---------- ESCENARIO: BOLICHE ----------
+function drawDisco() {
+  // fondo pared
+  px(0,0,W,110,'#15082e');
+  // luces de neón en la pared
+  for (let i=0;i<5;i++) {
+    const c = ['#ff2d78','#36d6ff','#9dff36','#ffd23e','#c04aff'][i];
+    const on = Math.floor(frame/12+i)%2===0;
+    cx.fillStyle = on ? c : '#2a1a44';
+    cx.fillRect(30+i*92, 30, 50, 6);
+  }
+  // cartel del boliche
+  cx.fillStyle = Math.floor(frame/20)%2===0 ? '#ff2d78' : '#ff7ae0';
+  cx.font='bold 16px monospace'; cx.textAlign='center';
+  cx.fillText('★ BOLICHE EL DESCONTROL ★', W/2, 22);
+  cx.textAlign='left';
+  // bola de espejos
+  const bx=W/2, by=58;
+  cx.fillStyle='#888'; cx.fillRect(bx-1,30,2,12);
+  for (let r=0;r<4;r++) for (let a=0;a<10;a++) {
+    const ang = a/10*Math.PI*2 + frame*0.01;
+    const rad = 5+r*4;
+    const lx = bx+Math.cos(ang)*rad*0.9, ly = by+Math.sin(ang)*rad*0.5;
+    const bright = (Math.floor(frame/6+a+r)%5===0);
+    cx.fillStyle = bright?'#ffffff':'#b8c4d8';
+    cx.fillRect(lx-1.5,ly-1.5,3,3);
+  }
+  // rayos de la bola
+  if (Math.floor(frame/30)%2===0) {
+    cx.globalAlpha=0.08; cx.fillStyle='#fff';
+    cx.beginPath(); cx.moveTo(bx,by); cx.lineTo(bx-160,H); cx.lineTo(bx-60,H); cx.closePath(); cx.fill();
+    cx.beginPath(); cx.moveTo(bx,by); cx.lineTo(bx+60,H); cx.lineTo(bx+160,H); cx.closePath(); cx.fill();
+    cx.globalAlpha=1;
+  }
+  // barra al fondo
+  px(W-130,76,120,34,'#3a1f0f');
+  px(W-130,76,120,5,'#5a3a1a');
+  cx.fillStyle='#ffd23e'; cx.font='bold 10px monospace';
+  cx.fillText('🍺 BARRA', W-110, 96);
+  // botellas
+  for (let i=0;i<6;i++) px(W-122+i*18, 64, 6, 12, ['#2d7a2d','#7a4a1a','#2d4a7a'][i%3]);
+  // piso de baldosas que pulsan
+  const cols=8, rows=10, tw=W/cols, th=(H-110)/rows;
+  const palette=['#1b0b38','#2a1052','#3a1668','#23104a'];
+  const flash=['#ff2d78','#36d6ff','#9dff36','#ffd23e','#c04aff'];
+  for (let r=0;r<rows;r++) for (let c=0;c<cols;c++) {
+    const beat = Math.floor(frame/15);
+    const isLit = ((r*7+c*13+beat)%17)===0;
+    cx.fillStyle = isLit ? flash[(r+c+beat)%flash.length] : palette[(r+c)%palette.length];
+    if (isLit) cx.globalAlpha=0.85;
+    cx.fillRect(c*tw, 110+r*th, tw-1, th-1);
+    cx.globalAlpha=1;
+  }
+}
+
+// ---------- HUD ----------
+function drawHUD() {
+  // panel superior
+  cx.fillStyle='rgba(0,0,0,.55)'; cx.fillRect(0,0,W,0);
+  cx.font='bold 13px monospace';
+  cx.fillStyle='#ffd23e';
+  cx.fillText('PUNTOS: '+score, 10, 14);
+  cx.fillStyle = timeLeft<10 && Math.floor(frame/10)%2===0 ? '#ff3636' : '#36d6ff';
+  cx.fillText('TIEMPO: '+Math.ceil(timeLeft), 10, 30);
+  if (multi>1) {
+    cx.fillStyle = Math.floor(frame/8)%2===0 ? '#9dff36':'#ffd23e';
+    cx.fillText('x2 ('+Math.ceil(multiT)+'s)', 130, 14);
+  }
+  // medidor de birra
+  const bw=150, bx=W-bw-12, by=8;
+  cx.fillStyle='#000'; cx.fillRect(bx-2,by-2,bw+4,18);
+  cx.fillStyle='#2a1a44'; cx.fillRect(bx,by,bw,14);
+  const fillW = bw*beer/100;
+  const grad = cx.createLinearGradient(bx,0,bx+bw,0);
+  grad.addColorStop(0,'#ffae00'); grad.addColorStop(1,'#ffd23e');
+  cx.fillStyle=grad; cx.fillRect(bx,by,fillW,14);
+  // espuma
+  if (beer>5) { cx.fillStyle='#fff'; cx.fillRect(bx+fillW-4,by,4,14); }
+  cx.fillStyle = beer>=100 && Math.floor(frame/8)%2===0 ? '#9dff36' : '#fff';
+  cx.font='bold 10px monospace';
+  cx.fillText(beer>=100 ? '🍺 ¡BIRRA LISTA! [B]' : '🍺 BIRRA '+beer+'%', bx+6, by+11);
+  // contador de birras
+  cx.fillStyle='#ffd23e'; cx.font='bold 11px monospace';
+  cx.fillText('Birras: '+'🍺'.repeat(Math.min(beersDrunk,8))+(beersDrunk>8?' x'+beersDrunk:''), bx, 38);
+}
+
+function drawFloats() {
+  cx.textAlign='center';
+  for (const f of floats) {
+    cx.globalAlpha = Math.min(1, f.t);
+    cx.fillStyle='#000'; cx.font='bold 13px monospace';
+    cx.fillText(f.txt, f.x+1, f.y+1);
+    cx.fillStyle=f.col;
+    cx.fillText(f.txt, f.x, f.y);
+  }
+  cx.globalAlpha=1; cx.textAlign='left';
+  for (const p of particles) {
+    cx.globalAlpha=Math.min(1,p.t);
+    if (p.kind==='heart') drawHeart(p.x,p.y,0.7,'#ff5c93');
+    cx.globalAlpha=1;
+  }
+}
+
+// ---------- PANTALLAS ----------
+function drawTitle() {
+  drawDisco();
+  cx.fillStyle='rgba(5,0,16,.78)'; cx.fillRect(0,0,W,H);
+  cx.textAlign='center';
+  // título neón parpadeante
+  const t1 = Math.floor(frame/14)%2===0;
+  cx.font='bold 34px monospace';
+  cx.fillStyle='#000'; cx.fillText('EL PANCHERO', W/2+3, 153);
+  cx.fillStyle = t1?'#ff2d78':'#ff7ae0'; cx.fillText('EL PANCHERO', W/2, 150);
+  cx.font='bold 40px monospace';
+  cx.fillStyle='#000'; cx.fillText('REBUSCADO', W/2+3, 198);
+  cx.fillStyle = t1?'#ffd23e':'#ffe98a'; cx.fillText('REBUSCADO', W/2, 195);
+  cx.font='11px monospace'; cx.fillStyle='#36d6ff';
+  cx.fillText('~ una noche en el boliche ~', W/2, 220);
+  // retrato grande del panchero riéndose
+  const bobT = Math.sin(frame*0.06)*3;
+  drawPortrait(W/2, 300+bobT, 5);
+  // instrucciones
+  cx.font='bold 12px monospace'; cx.fillStyle='#fff';
+  const ins = isTouch
+    ? ['FLECHAS: moverte', '💋 CHAPAR: besar a la que tiene ♥', '🍺 BIRRA: tomar cuando llega a 100%']
+    : ['FLECHAS / WASD: moverte', 'ESPACIO: chapar a la que tiene ♥', 'B: tomar birra cuando llega a 100%'];
+  ins.forEach((s,i)=>cx.fillText(s, W/2, 392+i*20));
+  cx.fillStyle='#9dff36'; cx.font='11px monospace';
+  cx.fillText('♥ = quiere chapar  |  sin ♥ = ¡cachetazo y -50!', W/2, 458);
+  cx.fillText('🌭 agarrá panchos: +puntos y +3 segundos', W/2, 476);
+  if (Math.floor(frame/20)%2===0) {
+    cx.font='bold 16px monospace'; cx.fillStyle='#ffd23e';
+    cx.fillText(isTouch?'▶ TOCÁ PARA EMPEZAR ◀':'▶ APRETÁ ESPACIO ◀', W/2, 530);
+  }
+  if (hiScore>0) { cx.fillStyle='#ff7ae0'; cx.font='12px monospace'; cx.fillText('RÉCORD: '+hiScore, W/2, 560); }
+  cx.fillStyle='#544a77'; cx.font='9px monospace';
+  cx.fillText('© 2026 MOOD WAY ARCADE — INSERT COIN', W/2, 588);
+  cx.textAlign='left';
+}
+
+function drawOver() {
+  drawDisco();
+  for (const g of girls) drawGirl(g);
+  drawPanchero(player.x, player.y, player.dir, 0, false, true);
+  cx.fillStyle='rgba(5,0,16,.85)'; cx.fillRect(0,0,W,H);
+  cx.textAlign='center';
+  cx.font='bold 36px monospace';
+  cx.fillStyle='#000'; cx.fillText('GAME OVER', W/2+3, 183);
+  cx.fillStyle='#ff3636'; cx.fillText('GAME OVER', W/2, 180);
+  cx.font='12px monospace'; cx.fillStyle='#9aa';
+  cx.fillText('Te echó el patovica... la noche terminó.', W/2, 215);
+  cx.font='bold 20px monospace'; cx.fillStyle='#ffd23e';
+  cx.fillText('PUNTOS: '+score, W/2, 270);
+  cx.font='bold 14px monospace'; cx.fillStyle='#ff7ae0';
+  cx.fillText('RÉCORD: '+hiScore + (score>=hiScore&&score>0?'  ★ ¡NUEVO!':''), W/2, 300);
+  cx.fillStyle='#36d6ff';
+  cx.fillText('Birras tomadas: '+beersDrunk+' 🍺', W/2, 330);
+  // ranking de títulos
+  let rango='QUEDADO';
+  if (score>=3000) rango='LEYENDA DEL BOLICHE';
+  else if (score>=2000) rango='REY DE LA PISTA';
+  else if (score>=1200) rango='CHAMUYERO PRO';
+  else if (score>=600) rango='PINTA ALGO';
+  cx.font='bold 16px monospace'; cx.fillStyle='#9dff36';
+  cx.fillText('RANGO: '+rango, W/2, 372);
+  if (Math.floor(frame/20)%2===0) {
+    cx.font='bold 15px monospace'; cx.fillStyle='#fff';
+    cx.fillText(isTouch?'▶ TOCÁ PARA JUGAR DE NUEVO ◀':'▶ ESPACIO PARA JUGAR DE NUEVO ◀', W/2, 440);
+  }
+  cx.textAlign='left';
+}
+
+// ---------- LOOP ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now-last)/1000);
+  last = now;
+  update(dt);
+
+  cx.save();
+  if (shake>0) cx.translate((Math.random()-.5)*shake, (Math.random()-.5)*shake);
+  if (drunkWobble>0 && state===ST.PLAY) {
+    cx.translate(W/2,H/2);
+    cx.rotate(Math.sin(frame*0.05)*0.01*drunkWobble*10);
+    cx.translate(-W/2,-H/2);
+  }
+
+  if (state === ST.TITLE) {
+    drawTitle();
+  } else if (state === ST.PLAY) {
+    drawDisco();
+    for (const p of panchos) drawPancho(p);
+    // dibujar por profundidad (y)
+    const ents = [...girls.map(g=>({y:g.y, draw:()=>drawGirl(g)})),
+                  {y:player.y, draw:()=>drawPanchero(player.x,player.y,player.dir,player.walk,kissAnim>0,slapAnim>0)}];
+    ents.sort((a,b)=>a.y-b.y).forEach(e=>e.draw());
+    drawFloats();
+    drawHUD();
+  } else {
+    drawOver();
+  }
+  cx.restore();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
