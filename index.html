@@ -57,6 +57,16 @@
   #padR{left:128px;bottom:62px;width:56px;height:52px;}
   #btnKiss{right:12px;bottom:56px;width:96px;height:76px;font-size:15px;border-color:#ff2d78;color:#ff5c93;border-radius:50%;}
   #btnBeer{right:118px;bottom:24px;width:78px;height:54px;font-size:14px;border-color:#ffd23e;color:#ffd23e;}
+  #btnMute{
+    position:absolute; top:6px; right:6px; z-index:12;
+    width:40px; height:40px; pointer-events:auto;
+    background:rgba(0,0,0,.45); border:2px solid rgba(255,0,200,.5);
+    color:#fff; font-size:18px; border-radius:8px;
+    display:flex; align-items:center; justify-content:center;
+    cursor:pointer; user-select:none; -webkit-user-select:none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #btnMute:active { background:rgba(255,0,200,.35); }
 </style>
 </head>
 <body>
@@ -64,6 +74,7 @@
   <canvas id="game" width="480" height="600"></canvas>
   <div id="crt"></div>
   <div id="vignette"></div>
+  <div id="btnMute">🔊</div>
   <div id="touch">
     <div class="tbtn" id="padU">▲</div>
     <div class="tbtn" id="padD">▼</div>
@@ -133,12 +144,169 @@ function sndBeer(){ beep(330,.1,'triangle',.1); setTimeout(()=>beep(440,.1,'tria
 function sndStart(){ [262,330,392,523].forEach((f,i)=>setTimeout(()=>beep(f,.1,'square',.08),i*100)); }
 function sndOver(){ [392,330,262,196].forEach((f,i)=>setTimeout(()=>beep(f,.18,'square',.09),i*160)); }
 
+// ---------- MÚSICA: CUMBIA (estilo teclado noventoso) ----------
+let musicOn = true, musicStarted = false;
+let mGain = null, mNext = 0, mStep = 0, noiseBuf = null;
+const MBPM = 100;
+const STEP = 60 / MBPM / 4;          // semicorcheas
+const mf = m => 440 * Math.pow(2, (m - 69) / 12);
+
+// progresión clásica cumbiera: Am | G | F | E  (4 compases x 16 pasos = 64)
+const PROG = [
+  { root: 45, chord: [57, 60, 64] },   // Am
+  { root: 43, chord: [55, 59, 62] },   // G
+  { root: 41, chord: [53, 57, 60] },   // F
+  { root: 40, chord: [52, 56, 59] }    // E
+];
+// melodía del teclado (paso, nota midi, largo en pasos)
+const MELODY = [
+  [0,76,2],[2,74,1],[4,72,2],[8,69,3],[12,72,2],[14,74,2],
+  [16,74,2],[18,71,1],[20,67,2],[24,71,3],[28,74,2],[30,76,2],
+  [32,77,2],[34,76,1],[36,72,2],[40,69,3],[44,72,2],[46,74,2],
+  [48,71,2],[50,68,1],[52,64,2],[56,68,2],[58,71,2],[60,76,3]
+];
+
+function getNoise() {
+  if (noiseBuf) return noiseBuf;
+  const len = AC.sampleRate * 0.5;
+  noiseBuf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  return noiseBuf;
+}
+function mOsc(type, f, t, d, vol, dest) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.value = f;
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + d);
+  o.connect(g); g.connect(dest);
+  o.start(t); o.stop(t + d + 0.02);
+}
+// bajo tumbado de cumbia
+function mBass(midi, t, d) {
+  const f = mf(midi);
+  const o = AC.createOscillator(), g = AC.createGain(), fl = AC.createBiquadFilter();
+  o.type = 'square'; o.frequency.value = f / 2;
+  fl.type = 'lowpass'; fl.frequency.value = 320;
+  g.gain.setValueAtTime(0.22, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + d);
+  o.connect(fl); fl.connect(g); g.connect(mGain);
+  o.start(t); o.stop(t + d + 0.02);
+  mOsc('triangle', f, t, d, 0.18, mGain);
+}
+// teclado a contratiempo (el "chiki-chiki" cumbiero)
+function mStab(chord, t) {
+  for (const m of chord) mOsc('square', mf(m), t, 0.11, 0.045, mGain);
+  for (const m of chord) mOsc('sawtooth', mf(m + 12), t, 0.08, 0.018, mGain);
+}
+// güiro: raspadita con ruido filtrado
+function mGuiro(t, long) {
+  const s = AC.createBufferSource(); s.buffer = getNoise();
+  const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 2.5;
+  const g = AC.createGain();
+  const d = long ? 0.16 : 0.05;
+  bp.frequency.setValueAtTime(long ? 2200 : 3800, t);
+  if (long) bp.frequency.linearRampToValueAtTime(4200, t + d);
+  g.gain.setValueAtTime(long ? 0.05 : 0.04, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + d);
+  s.connect(bp); bp.connect(g); g.connect(mGain);
+  s.start(t); s.stop(t + d + 0.02);
+}
+// bombo y timbal
+function mKick(t) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(140, t);
+  o.frequency.exponentialRampToValueAtTime(45, t + 0.1);
+  g.gain.setValueAtTime(0.3, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+  o.connect(g); g.connect(mGain);
+  o.start(t); o.stop(t + 0.14);
+}
+function mTimbal(t) {
+  const s = AC.createBufferSource(); s.buffer = getNoise();
+  const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 5000;
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0.05, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.04);
+  s.connect(hp); hp.connect(g); g.connect(mGain);
+  s.start(t); s.stop(t + 0.06);
+}
+// melodía del teclado líder
+function mLead(midi, t, d) {
+  const f = mf(midi);
+  const o = AC.createOscillator(), o2 = AC.createOscillator(), g = AC.createGain(), fl = AC.createBiquadFilter();
+  o.type = 'sawtooth'; o.frequency.value = f;
+  o2.type = 'square'; o2.frequency.value = f * 1.005;   // desafinado leve = sonido de teclado
+  fl.type = 'lowpass'; fl.frequency.value = 2600;
+  g.gain.setValueAtTime(0.07, t);
+  g.gain.setValueAtTime(0.07, t + d * 0.6);
+  g.gain.exponentialRampToValueAtTime(0.001, t + d);
+  o.connect(fl); o2.connect(fl); fl.connect(g); g.connect(mGain);
+  o.start(t); o.stop(t + d + 0.02);
+  o2.start(t); o2.stop(t + d + 0.02);
+}
+
+function playMusicStep(step, t) {
+  const bar = (step >> 4) & 3;        // compás 0..3
+  const s16 = step & 15;              // paso dentro del compás
+  const { root, chord } = PROG[bar];
+  // güiro: "taaa-ka-ka" en cada tiempo
+  if (s16 % 4 === 0) mGuiro(t, true);
+  if (s16 % 4 === 2 || s16 % 4 === 3) mGuiro(t, false);
+  // bombo en 1 y 3
+  if (s16 === 0 || s16 === 8) mKick(t);
+  // timbal en 2 y 4
+  if (s16 === 4 || s16 === 12) mTimbal(t);
+  // bajo: raíz en 1, quinta en el "y" del 2, raíz en 3, quinta en el "y" del 4
+  if (s16 === 0) mBass(root, t, STEP * 3);
+  if (s16 === 6) mBass(root - 5, t, STEP * 2);
+  if (s16 === 8) mBass(root, t, STEP * 3);
+  if (s16 === 14) mBass(root - 5, t, STEP * 2);
+  // teclado a contratiempo (los "y" de cada tiempo)
+  if (s16 % 4 === 2) mStab(chord, t);
+  // melodía
+  for (const [ms, note, len] of MELODY) {
+    if (ms === step) mLead(note, t, STEP * len * 0.95);
+  }
+}
+
+function musicScheduler() {
+  if (!AC || !musicStarted) return;
+  while (mNext < AC.currentTime + 0.18) {
+    if (musicOn) playMusicStep(mStep, mNext);
+    mStep = (mStep + 1) % 64;
+    mNext += STEP;
+  }
+}
+function startMusic() {
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    if (musicStarted) return;
+    musicStarted = true;
+    mGain = AC.createGain();
+    mGain.gain.value = 0.55;
+    mGain.connect(AC.destination);
+    mNext = AC.currentTime + 0.1;
+    mStep = 0;
+    setInterval(musicScheduler, 50);
+  } catch (e) {}
+}
+function toggleMusic() {
+  musicOn = !musicOn;
+  const b = document.getElementById('btnMute');
+  if (b) b.textContent = musicOn ? '🔊' : '🔇';
+  if (musicOn && !musicStarted) startMusic();
+}
+
 // ---------- INPUT ----------
 const keys = {};
 addEventListener('keydown', e => {
   if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
   keys[e.key.toLowerCase()] = true;
   if (e.key === ' ') keys['space'] = true;
+  if (e.key==='m'||e.key==='M') { toggleMusic(); return; }
   if (state !== ST.PLAY && (e.key===' '||e.key==='Enter')) tryStart();
   if (state === ST.PLAY && (e.key==='b'||e.key==='B')) drinkBeer();
   if (state === ST.PLAY && e.key===' ') tryKiss();
@@ -163,6 +331,10 @@ bindBtn('btnKiss','_k', () => { if(state===ST.PLAY) tryKiss(); else tryStart(); 
 bindBtn('btnBeer','_b', () => { if(state===ST.PLAY) drinkBeer(); else tryStart(); });
 cv.addEventListener('touchstart', e => { if(state!==ST.PLAY) tryStart(); }, {passive:true});
 cv.addEventListener('mousedown', () => { if(state!==ST.PLAY) tryStart(); });
+// botón de música
+const btnMute = document.getElementById('btnMute');
+btnMute.addEventListener('click', e => { e.stopPropagation(); startMusic(); toggleMusic(); });
+btnMute.addEventListener('touchstart', e => { e.preventDefault(); e.stopPropagation(); startMusic(); toggleMusic(); }, {passive:false});
 
 // ---------- JUGADOR ----------
 const player = { x:W/2, y:H/2+60, spd:2.4, dir:1, walk:0 };
@@ -198,6 +370,7 @@ function spawnPancho() {
 // ---------- LÓGICA ----------
 function tryStart() {
   if (state === ST.PLAY) return;
+  startMusic();
   score = 0; timeLeft = 60; beer = 0; beersDrunk = 0; multi = 1; multiT = 0;
   drunkWobble = 0; floats = []; particles = []; girls = []; panchos = [];
   player.x = W/2; player.y = H/2+60;
@@ -660,6 +833,8 @@ function drawTitle() {
   cx.fillStyle='#9dff36'; cx.font='11px monospace';
   cx.fillText('♥ = quiere chapar  |  sin ♥ = ¡cachetazo y -50!', W/2, 458);
   cx.fillText('🌭 agarrá panchos: +puntos y +3 segundos', W/2, 476);
+  cx.fillStyle='#36d6ff';
+  cx.fillText('🔊 música cumbia: tecla M o el parlante de arriba', W/2, 494);
   if (Math.floor(frame/20)%2===0) {
     cx.font='bold 16px monospace'; cx.fillStyle='#ffd23e';
     cx.fillText(isTouch?'▶ TOCÁ PARA EMPEZAR ◀':'▶ APRETÁ ESPACIO ◀', W/2, 530);
